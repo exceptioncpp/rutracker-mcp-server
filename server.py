@@ -7,7 +7,6 @@ from RuTracker using the py-rutracker-client library and FastMCP.
 
 import asyncio
 import base64
-import os
 import re
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -16,7 +15,6 @@ from bs4 import BeautifulSoup
 from fastmcp import Context, FastMCP
 from fastmcp.tools.base import ToolResult
 from mcp.types import BlobResourceContents, EmbeddedResource, TextContent
-from pydantic import AnyUrl, TypeAdapter, UrlConstraints
 
 # Load .env file if present (optional convenience for local development)
 try:
@@ -26,17 +24,12 @@ except ImportError:
     pass
 
 from py_rutracker import AsyncRuTrackerClient
+from client_access import ClientManager
 from py_rutracker.exceptions import (
-    RuTrackerAuthError,
     RuTrackerDownloadError,
     RuTrackerException,
     RuTrackerRequestError,
 )
-
-_mcp_resource_uri_adapter = TypeAdapter(
-    Annotated[AnyUrl, UrlConstraints(host_required=False)]
-)
-
 
 # ---------------------------------------------------------------------------
 # Lifespan: create and share a single authenticated async client
@@ -44,23 +37,12 @@ _mcp_resource_uri_adapter = TypeAdapter(
 
 @asynccontextmanager
 async def lifespan(server: FastMCP):
-    """Create the RuTracker async client once per server lifetime."""
-    login = os.environ.get("RUTRACKER_LOGIN")
-    password = os.environ.get("RUTRACKER_PASSWORD")
-    proxy = os.environ.get("RUTRACKER_PROXY")
-
-    if not login or not password:
-        raise RuntimeError(
-            "RUTRACKER_LOGIN and RUTRACKER_PASSWORD environment variables must be set."
-        )
-
-    client = AsyncRuTrackerClient(login=login, password=password, proxy=proxy or None)
-    await client.init()
-
+    """Manage the client without performing network login during MCP discovery."""
+    manager = ClientManager()
     try:
-        yield {"rutracker_client": client}
+        yield {"rutracker_client_manager": manager}
     finally:
-        await client.close()
+        await manager.close()
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +55,7 @@ mcp = FastMCP(
         "Search and download torrents from RuTracker. "
         "Use search_torrents to find content, get_torrent_info to read the description and quality/codec details, "
         "then download_torrent to get the .torrent file as an MCP file attachment. "
-        "Credentials are read from RUTRACKER_LOGIN and RUTRACKER_PASSWORD environment variables."
+        "Network tools may require interactive verification in the configured browser; follow the error instructions and retry only after the user completes it."
     ),
     lifespan=lifespan,
 )
@@ -83,9 +65,9 @@ mcp = FastMCP(
 # Helper
 # ---------------------------------------------------------------------------
 
-def _client(ctx: Context) -> AsyncRuTrackerClient:
-    """Retrieve the shared async client from the lifespan context."""
-    return ctx.lifespan_context["rutracker_client"]
+async def _client(ctx: Context) -> AsyncRuTrackerClient:
+    """Initialize the shared client when a network-dependent tool is called."""
+    return await ctx.lifespan_context["rutracker_client_manager"].get()
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +100,7 @@ async def search_torrents(
     if ctx:
         await ctx.info(f"Searching RuTracker for '{query}' (page {page})…")
 
-    client = _client(ctx)
+    client = await _client(ctx)
 
     try:
         results = await client.search(query, page=page, return_search_dict=True)
@@ -142,7 +124,7 @@ async def search_all_pages(
     """
     Search RuTracker across multiple pages and return all matching torrents.
 
-    Fetches pages in parallel (up to max_pages, each page returns up to 50 results).
+    Fetches up to max_pages, each with up to 50 results. Direct mode uses parallel requests; browser mode processes pages sequentially.
     Reports streaming progress as each page is fetched.
 
     Returns a combined list of torrent records (same schema as search_torrents).
@@ -153,26 +135,33 @@ async def search_all_pages(
         await ctx.info(f"Searching all pages for '{query}' (up to {max_pages} page(s))…")
         await ctx.report_progress(0, max_pages, "Starting multi-page search")
 
-    client = _client(ctx)
+    client = await _client(ctx)
 
     async def fetch_page(page: int) -> list[dict]:
-        try:
-            return await client.search(query, page=page, return_search_dict=True)
-        except RuTrackerException:
-            return []
-
-    tasks = [fetch_page(p) for p in range(1, max_pages + 1)]
+        return await client.search(query, page=page, return_search_dict=True)
 
     all_results: list[dict] = []
     completed = 0
-    for coro in asyncio.as_completed(tasks):
-        page_results = await coro
-        all_results.extend(page_results)
-        completed += 1
-        if ctx:
-            await ctx.report_progress(
-                completed, max_pages, f"Fetched {completed}/{max_pages} page(s)"
-            )
+    if ctx.lifespan_context["rutracker_client_manager"].backend == "browser":
+        # Avoid repeatedly requesting a challenged page in the browser.
+        for page in range(1, max_pages + 1):
+            all_results.extend(await fetch_page(page))
+            if ctx:
+                await ctx.report_progress(page, max_pages, f"Fetched {page}/{max_pages} page(s)")
+    else:
+        tasks = [asyncio.create_task(fetch_page(p)) for p in range(1, max_pages + 1)]
+        try:
+            for coro in asyncio.as_completed(tasks):
+                all_results.extend(await coro)
+                completed += 1
+                if ctx:
+                    await ctx.report_progress(completed, max_pages, f"Fetched {completed}/{max_pages} page(s)")
+        finally:
+            # A verification or request error must be visible to the caller.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     if ctx:
         await ctx.info(f"Multi-page search complete. Total results: {len(all_results)}.")
@@ -228,10 +217,10 @@ async def download_torrent(
         await ctx.info(f"Downloading torrent file for topic ID {topic_id}…")
         await ctx.report_progress(0, 100, "Initiating download")
 
-    client = _client(ctx)
+    client = await _client(ctx)
 
     try:
-        torrent_bytes = await client.download(topic_id)
+        torrent_bytes = await client.get_torrent(topic_id)
     except RuTrackerDownloadError as exc:
         raise ValueError(f"Download failed: {exc}") from exc
     except RuTrackerRequestError as exc:
@@ -243,9 +232,7 @@ async def download_torrent(
     base_name = f"rutracker_{topic_id}"
     filename = f"{base_name}.torrent"
     mime_type = "application/x-bittorrent"
-    uri = _mcp_resource_uri_adapter.validate_python(
-        f"file:///virtual/rutracker/{topic_id}/{filename}"
-    )
+    uri = f"file:///virtual/rutracker/{topic_id}/{filename}"
 
     if ctx:
         await ctx.report_progress(100, 100, "Complete")
@@ -295,30 +282,20 @@ async def get_torrent_info(
 
     This is the primary tool for getting quality/codec/resolution info before downloading.
     """
+    if topic_id <= 0:
+        raise ValueError("topic_id must be a positive integer")
+
     if ctx:
         await ctx.info(f"Fetching topic info for ID {topic_id}…")
         await ctx.report_progress(0, 100, "Fetching topic page")
 
-    client = _client(ctx)
+    client = await _client(ctx)
     base = "https://rutracker.org/forum"
     topic_url = f"{base}/viewtopic.php?t={topic_id}"
     download_url = f"{base}/dl.php?t={topic_id}"
 
-    try:
-        async with client.session.get(
-            topic_url,
-            ssl=client._ssl_context,
-            proxy=client.proxy,
-        ) as response:
-            if response.status != 200:
-                raise RuTrackerRequestError(
-                    f"Topic page returned HTTP {response.status}"
-                )
-            html = await response.text(encoding="utf-8", errors="replace")
-    except RuTrackerException:
-        raise
-    except Exception as exc:
-        raise RuTrackerRequestError(f"Failed to fetch topic page: {exc}") from exc
+    # Use the same HTTP backend as search and file retrieval.
+    html = await client._send_get_request(topic_url)
 
     if ctx:
         await ctx.report_progress(70, 100, "Parsing page")
@@ -397,6 +374,8 @@ async def get_topic_url(
 
     Useful for building links to share or open in a browser / torrent client.
     """
+    if topic_id <= 0:
+        raise ValueError("topic_id must be a positive integer")
     base = "https://rutracker.org/forum"
     topic_url = f"{base}/viewtopic.php?t={topic_id}"
     download_url = f"{base}/dl.php?t={topic_id}"
@@ -430,8 +409,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.transport == "stdio":
-        mcp.run(transport="stdio")
+        mcp.run(transport="stdio", show_banner=False)
     elif args.transport == "sse":
-        mcp.run(transport="sse", host=args.host, port=args.port)
+        mcp.run(transport="sse", host=args.host, port=args.port, show_banner=False)
     else:
-        mcp.run(transport="streamable-http", host=args.host, port=args.port)
+        mcp.run(transport="streamable-http", host=args.host, port=args.port, show_banner=False)
