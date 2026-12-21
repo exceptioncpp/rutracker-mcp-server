@@ -9,7 +9,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py client_access.py challenge_access.py browser_access.py ./
+COPY server.py client_access.py challenge_access.py browser_access.py torrent_validation.py ./
 
 # Railway injects PORT at runtime; default to 8000 for local use
 ENV PORT=8000

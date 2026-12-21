@@ -5,7 +5,6 @@ A Model Context Protocol server for searching and downloading torrents
 from RuTracker using the py-rutracker-client library and FastMCP.
 """
 
-import asyncio
 import base64
 import re
 from contextlib import asynccontextmanager
@@ -55,7 +54,7 @@ mcp = FastMCP(
         "Search and download torrents from RuTracker. "
         "Use search_torrents to find content, get_torrent_info to read the description and quality/codec details, "
         "then download_torrent to get the .torrent file as an MCP file attachment. "
-        "Network tools may require interactive verification in the configured browser; follow the error instructions and retry only after the user completes it."
+        "On a verification, login or access error, stop and report it. Do not automatically retry."
     ),
     lifespan=lifespan,
 )
@@ -124,7 +123,7 @@ async def search_all_pages(
     """
     Search RuTracker across multiple pages and return all matching torrents.
 
-    Fetches up to max_pages, each with up to 50 results. Direct mode uses parallel requests; browser mode processes pages sequentially.
+    Read pages in order. Stop at the first empty page or request error.
     Reports streaming progress as each page is fetched.
 
     Returns a combined list of torrent records (same schema as search_torrents).
@@ -137,31 +136,19 @@ async def search_all_pages(
 
     client = await _client(ctx)
 
-    async def fetch_page(page: int) -> list[dict]:
-        return await client.search(query, page=page, return_search_dict=True)
-
     all_results: list[dict] = []
-    completed = 0
-    if ctx.lifespan_context["rutracker_client_manager"].backend == "browser":
-        # Avoid repeatedly requesting a challenged page in the browser.
-        for page in range(1, max_pages + 1):
-            all_results.extend(await fetch_page(page))
-            if ctx:
-                await ctx.report_progress(page, max_pages, f"Fetched {page}/{max_pages} page(s)")
-    else:
-        tasks = [asyncio.create_task(fetch_page(p)) for p in range(1, max_pages + 1)]
-        try:
-            for coro in asyncio.as_completed(tasks):
-                all_results.extend(await coro)
-                completed += 1
-                if ctx:
-                    await ctx.report_progress(completed, max_pages, f"Fetched {completed}/{max_pages} page(s)")
-        finally:
-            # A verification or request error must be visible to the caller.
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+    seen: set[int] = set()
+    for page in range(1, max_pages + 1):
+        rows = await client.search(query, page=page, return_search_dict=True)
+        if ctx:
+            await ctx.report_progress(page, max_pages, f"Fetched {page}/{max_pages} page(s)")
+        # A request past the last page may return an earlier page again.
+        if not rows or all(row["topic_id"] in seen for row in rows):
+            break
+        for row in rows:
+            if row["topic_id"] not in seen:
+                seen.add(row["topic_id"])
+                all_results.append(row)
 
     if ctx:
         await ctx.info(f"Multi-page search complete. Total results: {len(all_results)}.")
@@ -316,16 +303,14 @@ async def get_torrent_info(
 
     # First post body — contains description, specs, quality info
     post_body = soup.find("div", class_="post_body")
-    description_html = ""
-    description = ""
-    if post_body:
-        description_html = str(post_body)
-        # Convert to readable text: replace <br> with newlines, strip tags
-        for br in post_body.find_all("br"):
-            br.replace_with("\n")
-        description = post_body.get_text(separator="\n").strip()
-        # Collapse excessive blank lines
-        description = re.sub(r"\n{3,}", "\n\n", description)
+    if post_body is None:
+        raise ValueError("Unexpected RuTracker topic page: missing first post.")
+    description_html = str(post_body)
+    for br in post_body.find_all("br"):
+        br.replace_with("\n")
+    description = re.sub(r"\n{3,}", "\n\n", post_body.get_text(separator="\n").strip())
+    if not description and not post_body.find("img"):
+        raise ValueError("Unexpected RuTracker topic page: empty first post.")
 
     # Poster (uploader)
     # Primary selector: RuTracker uses class="poster_nick" on the author link.

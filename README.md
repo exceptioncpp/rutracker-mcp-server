@@ -51,8 +51,8 @@ Set the following environment variables (or use a `.env` file with `python-doten
 
 | Variable | Required | Description |
 |---|---|---|
-| `RUTRACKER_LOGIN` | ✅ | Your RuTracker username |
-| `RUTRACKER_PASSWORD` | ✅ | Your RuTracker password |
+| `RUTRACKER_LOGIN` | Direct only | Your RuTracker username |
+| `RUTRACKER_PASSWORD` | Direct only | Your RuTracker password |
 | `RUTRACKER_PROXY` | ❌ | HTTP/SOCKS proxy URL (e.g. `socks5://127.0.0.1:1080`) |
 
 ---
@@ -155,7 +155,7 @@ Search for torrents on page N.
 
 ### `search_all_pages`
 
-Multi-page search with real-time progress streaming (parallel in direct mode, sequential in browser mode).
+Pages are fetched in order in both modes. The search stops at an empty or repeated page. A request error stops the entire call without returning partial results as a successful search.
 
 **Parameters:**
 - `query` (str) — search keywords
@@ -207,69 +207,54 @@ Get page and download URLs for a topic.
 
 ---
 
-## Notes
+## Request handling
 
-- RuTracker may require solving a CAPTCHA on first login or after inactivity. If authentication fails, log in via a browser on the same IP first.
-- This server downloads **only `.torrent` metadata files**, not the actual torrent content. Use a BitTorrent client (qBittorrent, Transmission, etc.) to download the content.
-- The server authenticates lazily on the first network tool call and reuses its session for the lifetime of the process.
+The default backend (`RUTRACKER_HTTP_BACKEND=direct`) uses the configured login and
+password. Discovery and `get_topic_url` work without a network session. Login is
+attempted once on the first network operation. Read requests can retry transient
+server and transport failures. A verification response, expired login, or 4xx
+response stops the call. Do not put these errors in an automatic retry loop.
 
-## Experimental browser backend (Windows first)
+A response with an unrecognized layout is an error, even with HTTP 200. Both
+backends check the structure of bencoded .torrent metadata before returning
+the original bytes. The attachment limit is 10 MiB. The checks do not verify
+piece hashes or download payload files.
 
-Cloudflare may return a challenge to a direct HTTP client. The direct backend
-now reports those responses explicitly and MCP tool discovery no longer
-depends on a successful login. The optional browser backend retains the SDK
-parsers and MCP tools, but uses a dedicated **visible Chromium profile**. When
-verification or sign-in is required, complete it yourself in the browser
-window and retry the tool. Requests are ordinary same-origin GET requests in
-that user-authorized session. This prototype does not automate interactive
-verification, export cookies, or disguise the browser.
+## Experimental browser backend
 
-From an existing Python 3.13 virtual environment on Windows:
+Browser mode uses a dedicated Chromium profile. It defaults to **headless**
+and requires an existing authorized session. A fresh profile has no login.
+This backend never sends a password, exports cookies or automates verification.
+If the profile is signed out or the site requires verification, the tool
+returns an error. No automatic fallback to a different backend occurs.
+
+Example from an existing Python 3.13 environment on Windows:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-browser.txt
 .\.venv\Scripts\python.exe -m playwright install chromium
 $env:RUTRACKER_HTTP_BACKEND = "browser"
-Remove-Item Env:RUTRACKER_PROXY -ErrorAction SilentlyContinue
+$env:RUTRACKER_PROXY = ""
 .\.venv\Scripts\python.exe check_browser.py --discovery-only
-.\.venv\Scripts\python.exe check_browser.py --query Ubuntu
 ```
 
-The smoke test launches the actual STDIO server and keeps the connection open
-while you complete interactive sign-in. To use the server in an MCP client,
-launch `python server.py --transport stdio`.
+The smoke test lists all five tools over STDIO. Without `--discovery-only`,
+it makes a single search call and returns a nonzero exit code on failure.
+It does not prompt for input. Set `RUTRACKER_BROWSER_HEADLESS=false` only
+when deliberately running a visible browser with an interactive MCP client.
 
-For use with MCP Inspector or another STDIO client, configure the same Python
-executable and `server.py --transport stdio` command with this repository as
-the working directory. Add `RUTRACKER_HTTP_BACKEND=browser` to the local
-`.env` or set it in the client process environment. If `RUTRACKER_PROXY` is
-set in `.env`, remove/comment that line for the browser prototype.
+The dedicated profile defaults to `.rutracker-browser/` (ignored by Git).
+Set `RUTRACKER_BROWSER_PROFILE` to an absolute private path if needed.
+Keep it outside shared folders and use one process per profile. Browser mode
+does not support `RUTRACKER_PROXY`. The provided Docker image uses direct mode.
 
-1. List tools. All five tools should appear before the browser opens.
-2. Call `search_torrents` (for example with `query=Ubuntu`). The first call
-   opens Chromium. If prompted, interactively complete the site's verification
-   and login in that window.
-3. Call the search tool again. Then exercise `get_torrent_info` and
-   `download_torrent` with a known, legally accessible topic.
-4. On a verification error, open RuTracker in the dedicated browser window,
-   complete the site's checks and try again once. Stop if access is denied.
+## Offline tests
 
-The dedicated profile is stored in `.rutracker-browser/` by default (ignored
-by Git). Treat it as confidential and keep it outside shared folders. Do not
-use an existing personal browser profile. You can set
-`RUTRACKER_BROWSER_PROFILE` to an absolute private path for stable operation.
-Only one process should use a profile at a time. The browser backend does
-not use the username/password variables and does not support the direct
-backend's proxy setting. Keep the browser visible and open while using the
-server. Browser mode requires a desktop session, so the existing Linux
-Docker image still runs direct mode only.
-
-Direct mode remains the default:
-
-```ini
-RUTRACKER_HTTP_BACKEND=direct
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Run offline regression tests with
-`python -m unittest discover -s tests -v`. Passing them does not establish
-whether RuTracker will permit automated requests in the user browser.
+Set `TEST_HEADLESS=1` to include Chromium if Playwright and its browser
+are installed. Browser fixtures use a new temporary profile and intercept
+requests offline. The HTTP tests use a loopback server and dummy credentials.
+These checks do not establish live access to RuTracker.

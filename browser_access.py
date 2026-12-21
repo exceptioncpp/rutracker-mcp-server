@@ -1,22 +1,19 @@
-"""Use a dedicated, visible browser with an interactively authorized RuTracker session.
-
-This backend neither exports cookies nor attempts to solve interactive verification.
-It asks the user to complete checks in the browser window.
-"""
+"""Read through a dedicated Chromium profile. Never automate interactive verification."""
 
 import asyncio
 import base64
+import os
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
-from challenge_access import VerificationRequired, check_challenge
+from challenge_access import LOGIN_MESSAGE, VerificationRequired, check_challenge, check_login
+from torrent_validation import MAX_RESPONSE_BYTES, validate_torrent
 
 SITE = "https://rutracker.org"
 FORUM = SITE + "/forum/index.php"
 LOGIN_SELECTOR = "#logged-in-username"
-MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
-# Keep the request in the visible browser's ordinary, same-origin context.
+# Keep the request in the browser's ordinary, same-origin context.
 _FETCH = """
 async ({url, binary, limit}) => {
     const controller = new AbortController();
@@ -108,12 +105,9 @@ def validate_result(result: dict, binary: bool):
         if "filename" not in headers.get("content-disposition", "").lower():
             raise VerificationRequired("No torrent attachment. Check the RuTracker browser session.")
         content = base64.b64decode(result["base64"], validate=True)
-        if len(content) > MAX_RESPONSE_BYTES or not content.startswith(b"d"):
-            raise ValueError("Response is not a valid-looking torrent file.")
-        return content
+        return validate_torrent(content)
     html = result["text"]
-    if 'id="logged-in-username"' not in html and "top-login-box" in html:
-        raise VerificationRequired("RuTracker session expired. Sign in again in the browser.")
+    check_login(html)
     return html
 
 
@@ -123,14 +117,24 @@ class BrowserSession:
         self._playwright = None
         self._context = None
         self._page = None
-        # One interactive profile, one request at a time.
+        self._headless = os.environ.get("RUTRACKER_BROWSER_HEADLESS", "true").lower() != "false"
+        # One dedicated profile, one request at a time.
         self._lock = asyncio.Lock()
+
+    async def _navigate(self):
+        response = await self._page.goto(FORUM, wait_until="domcontentloaded", timeout=30000)
+        if response is None or not is_site(response.url):
+            raise RuntimeError("Unexpected RuTracker navigation response.")
+        # Playwright returns a Response even for HTTP 403 and 5xx.
+        check_challenge(response.headers)
+        if response.status != 200:
+            raise RuntimeError(f"RuTracker returned HTTP {response.status}.")
 
     async def _open(self):
         if self._context is not None:
             if self._page is None or self._page.is_closed():
                 self._page = await self._context.new_page()
-                await self._page.goto(FORUM, wait_until="domcontentloaded", timeout=30000)
+                await self._navigate()
             return
         try:
             from playwright.async_api import async_playwright
@@ -143,11 +147,11 @@ class BrowserSession:
         self._playwright = await async_playwright().start()
         try:
             self._context = await self._playwright.chromium.launch_persistent_context(
-                str(self.profile), headless=False
+                str(self.profile), headless=self._headless
             )
             self._context.on("close", self._on_closed)
             self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-            await self._page.goto(FORUM, wait_until="domcontentloaded", timeout=30000)
+            await self._navigate()
         except BaseException:
             await self.close()
             raise
@@ -160,12 +164,12 @@ class BrowserSession:
         target = with_params(url, params)
         async with self._lock:
             await self._open()
-            if not is_site(self._page.url) or not await self._page.locator(LOGIN_SELECTOR).count():
-                raise VerificationRequired(
-                    "In the opened Chromium window, complete any site verification "
-                    "and sign in to your RuTracker account. Then retry this MCP call. "
-                    "Keep the browser window open."
-                )
+            if not is_site(self._page.url):
+                raise RuntimeError("RuTracker redirected outside its expected origin.")
+            if not await self._page.locator(LOGIN_SELECTOR).count():
+                if await self._page.locator('input[name="cap_sid"]').count():
+                    raise VerificationRequired("RuTracker CAPTCHA required. Request stopped.")
+                raise VerificationRequired(LOGIN_MESSAGE)
             result = await self._page.evaluate(
                 _FETCH, {"url": target, "binary": binary, "limit": MAX_RESPONSE_BYTES}
             )

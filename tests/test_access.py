@@ -52,11 +52,19 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(validate_result({"url": SITE, "status": 200, "headers": {}, "text": html}, False), html)
 
     def test_binary_attachment(self):
-        content = b"d4:infod4:name4:teste e".replace(b" ", b"")
+        content = b"d4:infod6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:" + b"a" * 20 + b"ee"
         result = {"url": SITE, "status": 200, "headers": {"content-disposition": 'attachment; filename="test.torrent"'}, "base64": base64.b64encode(content).decode()}
         self.assertEqual(validate_result(result, True), content)
         with self.assertRaises(VerificationRequired):
             validate_result({**result, "headers": {}}, True)
+
+    def test_browser_rejects_fake_attachment(self):
+        with self.assertRaisesRegex(ValueError, "metainfo"):
+            validate_result({
+                "url": SITE, "status": 200,
+                "headers": {"content-disposition": "attachment; filename=test.torrent"},
+                "base64": base64.b64encode(b"dummy").decode(),
+            }, True)
 
     def test_reject_alternate_origin(self):
         with self.assertRaises(ValueError):
@@ -87,7 +95,19 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runner.cleanup()
 
-    async def test_browser_requires_interactive_login(self):
+    async def test_navigation_distinguishes_challenge_and_plain_forbidden(self):
+        session = BrowserSession(Path(".rutracker-browser"))
+        for headers, error, pattern in [
+            ({"cf-mitigated": "challenge"}, VerificationRequired, "cf-mitigated"),
+            ({}, RuntimeError, "HTTP 403"),
+        ]:
+            response = Mock(url=SITE, status=403, headers=headers)
+            session._page = Mock(goto=AsyncMock(return_value=response))
+            with self.assertRaisesRegex(error, pattern):
+                await session._navigate()
+            session._page.goto.assert_awaited_once()
+
+    async def test_browser_reports_missing_login(self):
         session = BrowserSession(Path(".rutracker-browser"))
         page = Mock(url=SITE)
         page.locator.return_value.count = AsyncMock(return_value=0)

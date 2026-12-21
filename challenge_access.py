@@ -3,11 +3,13 @@
 from collections.abc import Mapping
 from typing import Any
 
+from bs4 import BeautifulSoup
+
 CHALLENGE_MESSAGE = (
     "RuTracker requires Cloudflare verification (cf-mitigated: challenge). "
-    "Complete the verification in a normal browser. If using the browser backend, "
-    "navigate to RuTracker in its opened window and then retry the MCP call."
+    "Request stopped. Do not retry automatically."
 )
+LOGIN_MESSAGE = "RuTracker sign in required or session expired. Request stopped."
 
 
 class VerificationRequired(RuntimeError):
@@ -22,8 +24,21 @@ def check_challenge(headers: Mapping[str, str]) -> None:
         raise VerificationRequired(CHALLENGE_MESSAGE)
 
 
+def check_login(html: str) -> None:
+    """Distinguish the site's own login form and CAPTCHA from Cloudflare."""
+    if not any(marker in html for marker in ("top-login-box", "login_password", "cap_sid")):
+        return
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one('input[name="cap_sid"]'):
+        raise VerificationRequired("RuTracker CAPTCHA required. Request stopped.")
+    if not soup.select_one("#logged-in-username") and soup.select_one(
+        '#top-login-box, .top-login-box, input[name="login_password"]'
+    ):
+        raise VerificationRequired(LOGIN_MESSAGE)
+
+
 async def check_http_response(response: Any) -> None:
-    """aiohttp response hook; leave unrelated HTTP status handling to the SDK."""
+    """aiohttp response hook; reject challenges before reading the body."""
     try:
         check_challenge(response.headers)
     except VerificationRequired:

@@ -1,4 +1,4 @@
-"""Interactive Windows smoke test through the actual MCP STDIO transport."""
+"""Smoke test over MCP STDIO. Headless by default, with no prompt or retry."""
 
 import argparse
 import asyncio
@@ -23,29 +23,12 @@ async def main(query: str, discovery_only: bool) -> int:
         print("MCP tools:", ", ".join(tool.name for tool in tools), flush=True)
         if discovery_only:
             return 0
-        for attempt in range(2):
-            result = await client.call_tool(
-                "search_torrents", {"query": query}, raise_on_error=False
-            )
-            if not result.is_error:
-                print("Search succeeded.", flush=True)
-                print(result.structured_content or result.content)
-                return 0
-            message = " ".join(
-                part.text for part in result.content if part.type == "text"
-            )
-            print(message, flush=True)
-            if attempt or not any(
-                marker in message.lower()
-                for marker in ("verification", "sign in", "session expired")
-            ):
-                break
-            await asyncio.to_thread(
-                input,
-                "Complete verification and sign-in in the browser, then press Enter "
-                "(Ctrl+C to stop): ",
-            )
-        return 1
+        result = await client.call_tool("search_torrents", {"query": query}, raise_on_error=False)
+        if result.is_error:
+            print(" ".join(p.text for p in result.content if p.type == "text"), flush=True)
+            return 1
+        print(result.structured_content or result.content)
+        return 0
 
 
 if __name__ == "__main__":

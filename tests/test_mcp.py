@@ -14,7 +14,7 @@ from challenge_access import VerificationRequired
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_and_download_with_browser_backend(self):
-        content = b"d4:test3:abce"
+        content = b"d4:infod6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:" + b"a" * 20 + b"ee"
         expected_tools = {
             "search_torrents", "search_all_pages", "get_torrent_info",
             "download_torrent", "get_topic_url",

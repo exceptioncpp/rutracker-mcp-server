@@ -1,0 +1,30 @@
+name: Client regression tests
+
+on:
+  push:
+    branches: [codex/browser-session-prototype]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+      FASTMCP_CHECK_FOR_UPDATES: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-browser.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python check_browser.py --discovery-only
+      - run: python -m playwright install --with-deps --only-shell chromium
+      - run: python -m unittest discover -s tests -p test_headless.py -v
+        env:
+          TEST_HEADLESS: "1"
